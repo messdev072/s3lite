@@ -91,3 +91,7 @@ junit.xml
 # Backup files
 *.bak
 *.backup
+
+# Test files
+test_upload.txt
+test_*.txt

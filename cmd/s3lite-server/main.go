@@ -33,8 +33,15 @@ func main() {
 		store = db.NewMemoryStore()
 	}
 	backend := storage.NewLocalBackend("./data")
-	srv := api.NewServer(store, backend, []byte("supersecretkey"))
+	multipartStore := storage.NewFSStore("./data/multipart")
+	srv := api.NewServer(store, backend, []byte("supersecretkey"), multipartStore)
 
-	log.Println("listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", srv.Routes()))
+	// Get port from environment variable, default to 8080
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	log.Printf("listening on :%s", port)
+	log.Fatal(http.ListenAndServe(":"+port, srv.Routes()))
 }
