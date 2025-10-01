@@ -2,8 +2,10 @@ package storage
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -71,7 +73,6 @@ func (s *FSStore) ListMultipartParts(uploadID string) ([]*MultipartPart, error) 
 
 func (s *FSStore) CompleteMultipart(uploadID string) (*MultipartUpload, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	upload, ok := s.uploads[uploadID]
 	if !ok {
@@ -79,6 +80,34 @@ func (s *FSStore) CompleteMultipart(uploadID string) (*MultipartUpload, error) {
 	}
 
 	delete(s.uploads, uploadID)
+	s.mu.Unlock()
+
+	finalPath := filepath.Join(s.baseDir, upload.Key)
+	out, err := os.Create(finalPath)
+	if err != nil {
+		return nil, err
+	}
+	defer out.Close()
+
+	var partNumbers []int
+	for partNum := range upload.Parts {
+		partNumbers = append(partNumbers, partNum)
+	}
+	sort.Ints(partNumbers)
+
+	for _, partNum := range partNumbers {
+		part := upload.Parts[partNum]
+		in, err := os.Open(part.Path)
+		if err != nil {
+			return nil, err
+		}
+		_, err = io.Copy(out, in)
+		in.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	_ = os.RemoveAll(upload.UploadPath) // Clean up part files
 	return upload, nil
 }
 

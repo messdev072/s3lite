@@ -13,10 +13,10 @@ import (
 	"s3lite/internal/db"
 	"s3lite/internal/storage"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/mux"
 )
 
 type Server struct {
@@ -36,36 +36,24 @@ func NewServer(store db.MetadataStore, backend storage.StorageBackend, secret []
 }
 
 func (s *Server) Routes() http.Handler {
-	mux := http.NewServeMux()
+	r := mux.NewRouter()
 
 	// Legacy endpoints (keeping for backward compatibility)
-	mux.HandleFunc("/upload", s.handleUpload)
-	mux.HandleFunc("/meta/", s.handleMetadata)
-	mux.HandleFunc("/presign/", s.handlePresign)
+	r.HandleFunc("/upload", s.handleUpload)
+	r.PathPrefix("/meta/").HandlerFunc(s.handleMetadata)
+	r.PathPrefix("/presign/").HandlerFunc(s.handlePresign)
 
 	// REST API endpoints
-	mux.HandleFunc("/objects", s.handleObjects)
-	mux.HandleFunc("/objects/", s.handleObjectsWithPath)
+	r.HandleFunc("/objects", s.handleObjects).Methods("POST")
+	r.PathPrefix("/objects/").HandlerFunc(s.handleObjectsWithPath)
 
 	// Multipart upload endpoints
-	mux.HandleFunc("/multipart/start", s.handleMultipartStart)
-	mux.HandleFunc("/multipart/", func(w http.ResponseWriter, r *http.Request) {
-		// Route between part upload and complete based on path structure
-		path := strings.TrimPrefix(r.URL.Path, "/multipart/")
-		parts := strings.Split(path, "/")
-		
-		if len(parts) == 1 && r.Method == http.MethodPost {
-			// POST /multipart/{uploadID} - complete multipart upload
-			s.handleMultipartComplete(w, r)
-		} else if len(parts) == 2 && r.Method == http.MethodPut {
-			// PUT /multipart/{uploadID}/{partNumber} - upload part
-			s.handleMultipartPart(w, r)
-		} else {
-			http.Error(w, "Invalid multipart endpoint", http.StatusBadRequest)
-		}
-	})
+	r.HandleFunc("/multipart/start", s.handleMultipartStart).Methods("POST")
+	r.HandleFunc("/multipart/{uploadID}/parts", s.handleMultipartList).Methods("GET")
+	r.HandleFunc("/multipart/{uploadID}/{partNumber}", s.handleMultipartPart).Methods("PUT")
+	r.HandleFunc("/multipart/{uploadID}", s.handleMultipartComplete).Methods("POST")
 
-	return mux
+	return r
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -290,13 +278,10 @@ func (s *Server) handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
-	vars := strings.Split(strings.TrimPrefix(r.URL.Path, "/multipart/"), "/")
-	if len(vars) < 2 {
-		http.Error(w, "Invalid multipart part URL", http.StatusBadRequest)
-		return
-	}
-	uploadID := vars[0]
-	partNumberStr := vars[1]
+	vars := mux.Vars(r)
+	uploadID := vars["uploadID"]
+	partNumberStr := vars["partNumber"]
+
 	partNumber, err := strconv.Atoi(partNumberStr)
 	if err != nil || partNumber < 1 {
 		http.Error(w, "Invalid part number", http.StatusBadRequest)
@@ -342,77 +327,121 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMultipartComplete(w http.ResponseWriter, r *http.Request) {
-	uploadID := strings.TrimPrefix(r.URL.Path, "/multipart/")
+	vars := mux.Vars(r)
+	uploadID := vars["uploadID"]
+
 	if uploadID == "" {
 		http.Error(w, "Invalid multipart complete URL", http.StatusBadRequest)
 		return
 	}
-	
-	// Get the parts for this upload
-	parts, err := s.MultipartStore.ListMultipartParts(uploadID)
-	if err != nil {
-		http.Error(w, "Failed to found multipart parts: "+err.Error(), http.StatusNotFound)
-		return
-	}
 
-	// Complete the multipart upload to get the upload info including the key
+	// Complete the multipart upload - this consolidates parts and creates final file
 	upload, err := s.MultipartStore.CompleteMultipart(uploadID)
 	if err != nil {
 		http.Error(w, "Failed to complete multipart upload: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+
 	key := upload.Key
 
-	finalPart := filepath.Join("./tmp/final", key)
-	os.MkdirAll(filepath.Dir(finalPart), 0755)
+	// The CompleteMultipart has already created the consolidated file at baseDir/key
+	// We need to get the file from where FSStore created it and move it to backend storage
 
-	hasher := sha256.New()
-	out, err := os.Create(finalPart)
-	if err != nil {
-		http.Error(w, "Failed to create final file: "+err.Error(), http.StatusInternalServerError)
+	// Try common base directories - this should match what's configured in main.go
+	possiblePaths := []string{
+		filepath.Join("./data/multipart", key),
+		filepath.Join("./data", key),
+		key, // In case it's in current directory
+	}
+
+	var finalFile *os.File
+	var finalPath string
+	for _, path := range possiblePaths {
+		if file, err := os.Open(path); err == nil {
+			finalFile = file
+			finalPath = path
+			break
+		}
+	}
+
+	if finalFile == nil {
+		http.Error(w, "Failed to find consolidated file after multipart completion", http.StatusInternalServerError)
 		return
 	}
-	defer out.Close()
+	defer finalFile.Close()
 
-	var total int64
-	for _, part := range parts {
-		f, err := os.Open(part.Path)
-		if err != nil {
-			http.Error(w, "Failed to open part file: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		n, err := io.Copy(io.MultiWriter(out, hasher), f)
-		total += n
-		if err != nil {
-			http.Error(w, "Failed to copy part file: "+err.Error(), http.StatusInternalServerError)
-			f.Close()
-			return
-		}
-		f.Close()
+	// Get file info for size
+	fileInfo, err := finalFile.Stat()
+	if err != nil {
+		http.Error(w, "Failed to get file info: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	total := fileInfo.Size()
+
+	// Calculate SHA256 hash while storing in backend
+	hasher := sha256.New()
+	finalFile.Seek(0, 0) // Reset to beginning
+
+	// Use TeeReader to hash while storing
+	teeReader := io.TeeReader(finalFile, hasher)
+	_, err = s.Backend.Put(r.Context(), key, teeReader, total, "application/octet-stream")
+	if err != nil {
+		http.Error(w, "Failed to store object in backend: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	sum := fmt.Sprintf("%x", hasher.Sum(nil))
 
-	rc, _ := os.Open(finalPart)
-	defer rc.Close()
-	_, err = s.Backend.Put(r.Context(), key, rc, total, "application/octet-stream")
-	if err != nil {
-		http.Error(w, "Failed to store object: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	_ = s.Store.Create(db.ObjectMeta{
+	// Store metadata
+	err = s.Store.Create(db.ObjectMeta{
 		Key:         key,
 		Size:        total,
 		ContentType: "application/octet-stream",
 		SHA256:      sum,
 		CreatedAt:   time.Now(),
 	})
+	if err != nil {
+		http.Error(w, "Failed to store metadata: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Clean up the temporary consolidated file
+	os.Remove(finalPath)
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"key":    key,
 		"size":   total,
 		"sha256": sum,
+	})
+}
+
+func (s *Server) handleMultipartList(w http.ResponseWriter, r *http.Request) {
+	uploadID := mux.Vars(r)["uploadID"]
+
+	paths, err := s.MultipartStore.ListMultipartParts(uploadID)
+	if err != nil {
+		http.Error(w, "Failed to list multipart parts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	type respPart struct {
+		PartNumber int    `json:"part_number"`
+		Size       int64  `json:"size"`
+		SHA256     string `json:"sha256"`
+	}
+
+	respParts := make([]respPart, 0, len(paths))
+	for _, p := range paths {
+		respParts = append(respParts, respPart{
+			PartNumber: p.PartNumber,
+			Size:       p.Size,
+			SHA256:     p.SHA256,
+		})
+	}
+
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"upload_id": uploadID,
+		"parts":     respParts,
 	})
 }
 

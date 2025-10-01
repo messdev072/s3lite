@@ -39,15 +39,29 @@ curl -X PUT \
   "$BASE_URL/multipart/$UPLOAD_ID/2" \
   -w "\nHTTP Status: %{http_code}\n"
 
-# Test 4: Complete multipart upload
-echo -e "\n=== Test 4: Complete multipart upload ==="
+# Test 4: List multipart parts
+echo -e "\n=== Test 4: List multipart parts ==="
+LIST_RESPONSE=$(curl -s -X GET "$BASE_URL/multipart/$UPLOAD_ID/parts")
+echo "List parts response:"
+echo "$LIST_RESPONSE" | jq '.' 2>/dev/null || echo "$LIST_RESPONSE"
+
+# Verify we have 2 parts
+PART_COUNT=$(echo "$LIST_RESPONSE" | jq '.parts | length' 2>/dev/null)
+if [ "$PART_COUNT" == "2" ]; then
+    echo "✅ Successfully listed $PART_COUNT parts"
+else
+    echo "⚠️  Expected 2 parts, got: $PART_COUNT"
+fi
+
+# Test 5: Complete multipart upload
+echo -e "\n=== Test 5: Complete multipart upload ==="
 curl -X POST \
   "$BASE_URL/multipart/$UPLOAD_ID" \
   -w "\nHTTP Status: %{http_code}\n" \
   -s | jq '.' 2>/dev/null || echo "Response received"
 
-# Test 5: Download the completed object
-echo -e "\n=== Test 5: Download completed object ==="
+# Test 6: Download the completed object
+echo -e "\n=== Test 6: Download completed object ==="
 curl -X GET \
   "$BASE_URL/objects/test-multipart.txt" \
   -w "\nHTTP Status: %{http_code}\n"
