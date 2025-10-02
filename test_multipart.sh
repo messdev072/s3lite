@@ -4,7 +4,7 @@
 
 echo "Testing s3lite multipart upload endpoints..."
 
-BASE_URL="http://localhost:8081"
+BASE_URL="http://localhost:8080"
 
 # Test 1: Start multipart upload
 echo -e "\n=== Test 1: Start multipart upload ==="

@@ -23,10 +23,10 @@ type Server struct {
 	Store          db.MetadataStore
 	Backend        storage.StorageBackend
 	Secret         []byte
-	MultipartStore storage.MultipartStore
+	MultipartStore db.MultipartStore
 }
 
-func NewServer(store db.MetadataStore, backend storage.StorageBackend, secret []byte, multipartStore storage.MultipartStore) *Server {
+func NewServer(store db.MetadataStore, backend storage.StorageBackend, secret []byte, multipartStore db.MultipartStore) *Server {
 	return &Server{
 		Store:          store,
 		Backend:        backend,
@@ -52,6 +52,7 @@ func (s *Server) Routes() http.Handler {
 	r.HandleFunc("/multipart/{uploadID}/parts", s.handleMultipartList).Methods("GET")
 	r.HandleFunc("/multipart/{uploadID}/{partNumber}", s.handleMultipartPart).Methods("PUT")
 	r.HandleFunc("/multipart/{uploadID}", s.handleMultipartComplete).Methods("POST")
+	r.HandleFunc("/multipart/{uploadID}", s.handleMultipartAbort).Methods("DELETE")
 
 	return r
 }
@@ -306,7 +307,7 @@ func (s *Server) handleMultipartPart(w http.ResponseWriter, r *http.Request) {
 	}
 	sum := fmt.Sprintf("%x", hasher.Sum(nil))
 
-	part := &storage.MultipartPart{
+	part := &db.MultipartPart{
 		PartNumber: partNumber,
 		Size:       n,
 		SHA256:     sum,
@@ -442,6 +443,20 @@ func (s *Server) handleMultipartList(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"upload_id": uploadID,
 		"parts":     respParts,
+	})
+}
+
+func (s *Server) handleMultipartAbort(w http.ResponseWriter, r *http.Request) {
+	uploadID := mux.Vars(r)["uploadID"]
+
+	if err := s.MultipartStore.AbortMultipart(uploadID); err != nil {
+		http.Error(w, "Failed to abort multipart upload: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	json.NewEncoder(w).Encode(map[string]string{
+		"upload_id": uploadID,
+		"status":    "aborted",
 	})
 }
 

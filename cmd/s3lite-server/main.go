@@ -33,7 +33,7 @@ func main() {
 		store = db.NewMemoryStore()
 	}
 	backend := storage.NewLocalBackend("./data")
-	multipartStore := storage.NewFSStore("./data/multipart")
+	multipartStore := db.NewFSStore("./data/multipart")
 	srv := api.NewServer(store, backend, []byte("supersecretkey"), multipartStore)
 
 	// Get port from environment variable, default to 8080
